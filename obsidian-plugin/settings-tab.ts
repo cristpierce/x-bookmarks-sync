@@ -83,6 +83,16 @@ export class XBookmarksSyncSettingTab extends PluginSettingTab {
 
     renderChips();
 
+    new Setting(containerEl)
+      .setName('Import article bodies during sync')
+      .setDesc('When a bookmarked tweet is a native X long-form article, automatically fetch its full body into the note during sync. Slower for large syncs — each article opens a hidden background page.')
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.importArticleBodiesOnSync)
+        .onChange(async (value) => {
+          this.plugin.settings.importArticleBodiesOnSync = value;
+          await this.plugin.saveSettings();
+        }));
+
     const lastSync = this.plugin.settings.lastSyncAt
       ? new Date(this.plugin.settings.lastSyncAt).toLocaleString()
       : 'Never synced yet';

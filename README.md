@@ -25,6 +25,7 @@ Sync your X (Twitter) bookmarks directly into your Obsidian vault as clean, stru
 - **Long tweets supported** — premium long-form posts are imported in full, not truncated at the visible "Show more" cutoff
 - **Images embedded** — photo attachments on bookmarked tweets are saved as Markdown image links to the X CDN
 - **Import X article body** — for tweets that are native X long-form articles, fetch the full article body into the note and rename the file to the article title (right-click in note, command palette, or toolbar button while viewing the article)
+- **Auto-import article bodies (opt-in)** — turn on **Import article bodies during sync** to pull full bodies for newly-imported articles automatically, plus an **Import article bodies for all bookmarks (backfill)** command to fill in every existing bookmark note
 - **Re-import on next sync** — delete a single bookmark from history with one click and have it re-imported on the next sync
 - **Copy main content** — clipboard-copy the focal tweet/article from the webview, replies stripped, powered by [Defuddle](https://github.com/kepano/defuddle)
 - **Configurable folder & tags** — set where notes land and what tags are applied in plugin settings
@@ -65,6 +66,8 @@ For bookmarks that point at native X long-form articles (URLs like `x.com/<user>
 
 If the bookmarked tweet isn't actually an article, the plugin shows a Notice and skips the import — no replies or unrelated content get pulled in.
 
+**Bulk options:** enable **Import article bodies during sync** in settings to do this automatically for every newly-imported article, or run **Import article bodies for all bookmarks (backfill)** from the command palette to fill in bodies for all existing bookmark notes that are articles (skips non-articles, runs in your logged-in session).
+
 ### Re-import a bookmark
 
 Need to refresh a single note (for example, you imported it before long-tweet support landed)? Right-click in the note's editor → **Re-import this bookmark on next sync** (also in the command palette). The plugin removes the tweet id from import history and moves the file to the system trash; on the next sync the bookmark appears as new in the selection modal.
@@ -85,6 +88,7 @@ While viewing any X page in the webview, click **Copy main content** in the tool
 | Copy the focal tweet/article to clipboard | — | — | **Copy main content** (visible on any non-bookmarks X page) |
 | Import the article body into the bookmark note | **Import X article body** | **Import X article body to current note** | **Import article** (visible on `/status/` or `/article/` pages) |
 | Re-import a single bookmark on the next sync | **Re-import this bookmark on next sync** | **Re-import this bookmark on next sync** | — |
+| Import article bodies for every bookmark note (backfill) | — | **Import article bodies for all bookmarks (backfill)** | — |
 
 The right-click menu items only appear on bookmark notes — that is, notes whose YAML frontmatter contains an X URL (`url:` or `article_url:`).
 
@@ -100,6 +104,7 @@ Open **Settings → X Bookmarks Sync** to configure:
 |---|---|---|
 | **Default folder** | Vault folder where bookmark notes are saved | `x-bookmarks` |
 | **Default tags** | Tags applied to every imported note (chip UI — press Enter to add) | `twitter`, `bookmark` |
+| **Import article bodies during sync** | Auto-fetch the full body of newly-imported native X Articles during sync (slower — each opens a hidden background page) | Off |
 | **Last sync** | Timestamp of the most recent successful import (read-only) | — |
 | **Clear import history** | Removes all tracked import IDs, allowing previously imported bookmarks to be re-imported | — |
 

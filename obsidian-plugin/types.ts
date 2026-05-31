@@ -23,4 +23,5 @@ export interface XBookmarksSyncData {
   lastSyncAt: string | null;
   lastShownVersion: string | null;
   forceFullScanOnNextSync: boolean;
+  importArticleBodiesOnSync: boolean;
 }

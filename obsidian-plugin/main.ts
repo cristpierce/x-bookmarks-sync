@@ -21,6 +21,19 @@ function toArticleUrl(url: string): string {
   return url.replace(/(\/[^/]+)\/status\/(\d+)/, '$1/article/$2');
 }
 
+// Host allowlist for anything loaded into a webview. Path-agnostic (covers
+// /i/bookmarks, /status/, /article/, etc.) but never lets a non-X host through.
+function isXHostUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const h = u.hostname.replace(/^www\./, '');
+    return h === 'x.com' || h === 'twitter.com' || h.endsWith('.x.com') || h.endsWith('.twitter.com');
+  } catch {
+    return false;
+  }
+}
+
 export default class XBookmarksSync extends Plugin {
   importedIds: Set<string> = new Set();
   settings: XBookmarksSyncData = {
@@ -30,8 +43,13 @@ export default class XBookmarksSync extends Plugin {
     lastSyncAt: null,
     lastShownVersion: null,
     forceFullScanOnNextSync: false,
+    importArticleBodiesOnSync: false,
   };
   pendingOpenUrl: string | null = null;
+  // Guards against overlapping article-body imports — the sync auto-import, the
+  // backfill command, and the per-note command can otherwise race on the same file.
+  private articleInFlight: Set<string> = new Set();
+  private backfilling = false;
 
   async onload() {
     const data = (await this.loadData()) as Partial<XBookmarksSyncData> | null;
@@ -42,6 +60,7 @@ export default class XBookmarksSync extends Plugin {
       lastSyncAt: data?.lastSyncAt ?? null,
       lastShownVersion: data?.lastShownVersion ?? null,
       forceFullScanOnNextSync: data?.forceFullScanOnNextSync ?? false,
+      importArticleBodiesOnSync: data?.importArticleBodiesOnSync ?? false,
     };
     this.importedIds = new Set(this.settings.importedIds);
     await this.maybeShowWhatsNew();
@@ -75,6 +94,14 @@ export default class XBookmarksSync extends Plugin {
       name: 'Re-import this bookmark on next sync',
       callback: () => {
         void this.reimportBookmarkForActiveFile();
+      }
+    });
+
+    this.addCommand({
+      id: 'backfill-article-bodies',
+      name: 'Import article bodies for all bookmarks (backfill)',
+      callback: () => {
+        void this.backfillArticleBodies();
       }
     });
 
@@ -125,6 +152,10 @@ export default class XBookmarksSync extends Plugin {
   }
 
   async openUrlInWebview(url: string) {
+    if (!isXHostUrl(url)) {
+      new Notice('X Bookmarks Sync: refusing to open a non-X URL in the webview.');
+      return;
+    }
     const existingLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
     if (existingLeaves.length > 0) {
       // View already open — navigate directly, no race possible
@@ -233,35 +264,57 @@ export default class XBookmarksSync extends Plugin {
     return null;
   }
 
-  private async appendArticleToNote(file: TFile, sourceUrl: string) {
+  private async appendArticleToNote(file: TFile, sourceUrl: string, opts: { silent?: boolean; idHint?: string; authorHint?: string } = {}): Promise<'added' | 'skipped' | 'not-article' | 'failed'> {
+    const notify = (msg: string) => { if (!opts.silent) new Notice(msg); };
+    if (this.articleInFlight.has(file.path)) {
+      notify('Article import already running for this note.');
+      return 'skipped';
+    }
+    this.articleInFlight.add(file.path);
+    try {
     const existing = await this.app.vault.read(file);
     if (FULL_ARTICLE_HEADING.test(existing)) {
-      new Notice('Article body already added to this note.');
-      return;
+      notify('Article body already added to this note.');
+      return 'skipped';
     }
 
     const articleUrl = toArticleUrl(sourceUrl);
-    new Notice('Fetching article body…');
+    // Host-validation invariant: only ever load x.com/twitter.com article URLs in the
+    // hidden webview. The per-note callers already gate on X_URL_PATTERN; enforce it
+    // here too so every path — including the sync-time batch importer — is safe by
+    // construction and can never be steered to an arbitrary host by a crafted bookmark.
+    if (!X_URL_PATTERN.test(articleUrl)) {
+      notify('No X article found for this note.');
+      return 'not-article';
+    }
+    notify('Fetching article body…');
     const result = await this.fetchArticleByHiddenWebview(articleUrl);
     if (!result.ok) {
       if (result.reason === 'not-article') {
-        new Notice('This tweet has no article body.');
-      } else {
-        new Notice('Failed to fetch article body.');
+        notify('This tweet has no article body.');
+        return 'not-article';
       }
-      return;
+      notify('Failed to fetch article body.');
+      return 'failed';
     }
 
+    // Re-read right before writing: the fetch took seconds, during which another
+    // path could have added the body. Use the fresh content as the write base.
+    const current = await this.app.vault.read(file);
+    if (FULL_ARTICLE_HEADING.test(current)) {
+      notify('Article body already added to this note.');
+      return 'skipped';
+    }
     const titleLine = result.title.trim() ? `### ${result.title.trim()}\n\n` : '';
-    await this.app.vault.modify(file, `${existing}\n\n## Full article\n\n${titleLine}${result.markdown}\n`);
+    await this.app.vault.modify(file, `${current}\n\n## Full article\n\n${titleLine}${result.markdown}\n`);
 
     let renamedTo: string | null = null;
     if (result.title.trim()) {
       try {
         const dir = file.parent?.path ?? '';
         const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-        const idStr = String(fm?.id ?? '');
-        const authorStr = String(fm?.author ?? '');
+        const idStr = String(fm?.id ?? opts.idHint ?? '');
+        const authorStr = String(fm?.author ?? opts.authorHint ?? '');
         const desired = this.buildFileNameInDir(dir, idStr, authorStr, result.title);
         if (desired !== file.path) {
           let target = desired;
@@ -278,7 +331,11 @@ export default class XBookmarksSync extends Plugin {
       }
     }
 
-    new Notice(renamedTo ? 'Article body added and note renamed.' : 'Article body added.');
+    notify(renamedTo ? 'Article body added and note renamed.' : 'Article body added.');
+    return 'added';
+    } finally {
+      this.articleInFlight.delete(file.path);
+    }
   }
 
   async fetchArticleByHiddenWebview(url: string): Promise<FetchArticleResult> {
@@ -415,20 +472,100 @@ export default class XBookmarksSync extends Plugin {
     }
 
     let count = 0;
+    const newArticleNotes: { file: TFile; tweet: Tweet }[] = [];
     for (const tweet of bookmarks) {
       const fileName = this.getFileName(tweet);
       const fileExists = this.app.vault.getAbstractFileByPath(fileName);
 
       if (!fileExists) {
         const content = this.formatTweet(tweet);
-        await this.app.vault.create(fileName, content);
+        const created = await this.app.vault.create(fileName, content);
         count++;
+        // Queue native X long-form articles for optional body import below.
+        if (tweet.article && created instanceof TFile) {
+          newArticleNotes.push({ file: created, tweet });
+        }
       }
       this.importedIds.add(tweet.id);
     }
     this.settings.lastSyncAt = new Date().toISOString();
     await this.saveSettings();
     new Notice(`Successfully saved ${count} new bookmarks!`);
+
+    if (this.settings.importArticleBodiesOnSync && newArticleNotes.length > 0) {
+      await this.importArticleBodiesForNotes(newArticleNotes);
+    }
+  }
+
+  // Opt-in (Settings → "Import article bodies during sync"): after a sync,
+  // fetch full bodies for newly imported tweets that are native X long-form
+  // articles. Serial by design (each fetch opens a hidden webview) with
+  // per-item error isolation so one failure never aborts the batch.
+  private async importArticleBodiesForNotes(notes: { file: TFile; tweet: Tweet }[]) {
+    const total = notes.length;
+    let added = 0;
+    for (let i = 0; i < total; i++) {
+      const { file, tweet } = notes[i];
+      new Notice(`Importing article bodies… (${i + 1}/${total})`);
+      try {
+        // Use the host-validated article URL from the card (not the unvalidated tweet.url).
+        const status = await this.appendArticleToNote(file, tweet.article?.url ?? tweet.url, { silent: true, idHint: tweet.id, authorHint: tweet.name });
+        if (status === 'added') added++;
+      } catch (err) {
+        console.error('article body import failed during sync:', err);
+      }
+    }
+    new Notice(`Imported ${added} article ${added === 1 ? 'body' : 'bodies'}.`);
+  }
+
+  // User-triggered backfill: scan every bookmark note in the configured folder and
+  // import the full body for any that points at a native X Article and doesn't have
+  // one yet. Uses `article_url` (the canonical /i/article/ URL) when present, else the
+  // tweet `url`. Serial, with progress, and self-skipping of non-articles. Runs in the
+  // user's logged-in webview (the only context that can fetch X article bodies).
+  async backfillArticleBodies() {
+    if (this.backfilling) {
+      new Notice('Backfill already running.');
+      return;
+    }
+    // Target only this plugin's bookmark notes (frontmatter `id`) that carry a known
+    // X *article* URL (`article_url`), located by signature rather than by the
+    // configured Default folder (users move notes). Requiring article_url avoids
+    // opening a hidden webview for every plain-tweet bookmark. Direct articles that
+    // lack article_url are handled by the per-note "Import X article body" command.
+    const candidates: { file: TFile; sourceUrl: string }[] = [];
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!fm || fm.id == null) continue;
+      const sourceUrl = typeof fm.article_url === 'string' ? fm.article_url : '';
+      if (X_URL_PATTERN.test(sourceUrl)) candidates.push({ file, sourceUrl });
+    }
+    if (candidates.length === 0) {
+      new Notice('No bookmark notes with an X article URL found to backfill.');
+      return;
+    }
+    this.backfilling = true;
+    new Notice(`Backfilling article bodies across ${candidates.length} note(s)… this can take a few minutes.`);
+    let added = 0, skipped = 0, notArticle = 0, failed = 0;
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const { file, sourceUrl } = candidates[i];
+        new Notice(`Article bodies… (${i + 1}/${candidates.length})`);
+        try {
+          const status = await this.appendArticleToNote(file, sourceUrl, { silent: true });
+          if (status === 'added') added++;
+          else if (status === 'skipped') skipped++;
+          else if (status === 'not-article') notArticle++;
+          else failed++;
+        } catch (err) {
+          failed++;
+          console.error('backfill article body failed:', err);
+        }
+      }
+    } finally {
+      this.backfilling = false;
+    }
+    new Notice(`Backfill done: ${added} imported, ${skipped} already had one, ${notArticle} not articles${failed ? `, ${failed} failed` : ''}.`);
   }
 
   formatTweet(tweet: Tweet) {
