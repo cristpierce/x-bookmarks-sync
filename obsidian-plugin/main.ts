@@ -266,11 +266,15 @@ export default class XBookmarksSync extends Plugin {
 
   private async appendArticleToNote(file: TFile, sourceUrl: string, opts: { silent?: boolean; idHint?: string; authorHint?: string } = {}): Promise<'added' | 'skipped' | 'not-article' | 'failed'> {
     const notify = (msg: string) => { if (!opts.silent) new Notice(msg); };
-    if (this.articleInFlight.has(file.path)) {
+    // Lock on the path captured BEFORE any await: the note may be renamed below
+    // (file.path mutates), so deleting file.path in `finally` would free the wrong
+    // key and leak the original — falsely suppressing future imports for that path.
+    const lockKey = file.path;
+    if (this.articleInFlight.has(lockKey)) {
       notify('Article import already running for this note.');
       return 'skipped';
     }
-    this.articleInFlight.add(file.path);
+    this.articleInFlight.add(lockKey);
     try {
     const existing = await this.app.vault.read(file);
     if (FULL_ARTICLE_HEADING.test(existing)) {
@@ -334,7 +338,7 @@ export default class XBookmarksSync extends Plugin {
     notify(renamedTo ? 'Article body added and note renamed.' : 'Article body added.');
     return 'added';
     } finally {
-      this.articleInFlight.delete(file.path);
+      this.articleInFlight.delete(lockKey);
     }
   }
 
@@ -362,9 +366,24 @@ export default class XBookmarksSync extends Plugin {
       // Extra settle delay so React finishes rendering article body
       await new Promise(resolve => activeWindow.setTimeout(resolve, 2000));
 
-      // If X redirected us off /article/, this tweet has no article body
+      // Post-load host-validation invariant: an initial X `src` can still REDIRECT
+      // off-domain (e.g. to https://evil.example/article/123, which would pass a
+      // path-only check). Never parse HTML from a non-X host — that would exfiltrate
+      // an arbitrary page into the vault. Treat an off-X final URL as a fetch failure
+      // (NOT 'not-article', so the batch importers don't miscount it as "no article").
       const finalUrl = await webview.executeJavaScript('window.location.href') as string;
-      if (typeof finalUrl !== 'string' || !/\/article\/\d+/.test(finalUrl)) {
+      if (typeof finalUrl !== 'string' || !isXHostUrl(finalUrl)) {
+        console.error('fetchArticleByHiddenWebview: redirected off X, refusing to parse:', finalUrl);
+        return { ok: false, reason: 'fetch-failed' };
+      }
+      if (!/\/article\/\d+/.test(finalUrl)) {
+        // Stayed on X but left the article path. A logged-in user hitting a non-article
+        // tweet lands on /status/<id> (a genuine "no article"); a logged-out user is
+        // bounced to a login/flow page. Distinguish the auth case so the importers can
+        // warn ("check you're logged in") instead of reporting "not an article".
+        if (/\/(?:login|logout|account|i\/flow)\b/.test(finalUrl)) {
+          return { ok: false, reason: 'fetch-failed' };
+        }
         return { ok: false, reason: 'not-article' };
       }
 
@@ -503,7 +522,7 @@ export default class XBookmarksSync extends Plugin {
   // per-item error isolation so one failure never aborts the batch.
   private async importArticleBodiesForNotes(notes: { file: TFile; tweet: Tweet }[]) {
     const total = notes.length;
-    let added = 0;
+    let added = 0, failed = 0;
     for (let i = 0; i < total; i++) {
       const { file, tweet } = notes[i];
       new Notice(`Importing article bodies… (${i + 1}/${total})`);
@@ -511,11 +530,19 @@ export default class XBookmarksSync extends Plugin {
         // Use the host-validated article URL from the card (not the unvalidated tweet.url).
         const status = await this.appendArticleToNote(file, tweet.article?.url ?? tweet.url, { silent: true, idHint: tweet.id, authorHint: tweet.name });
         if (status === 'added') added++;
+        else if (status === 'failed') failed++;
       } catch (err) {
+        failed++;
         console.error('article body import failed during sync:', err);
       }
     }
-    new Notice(`Imported ${added} article ${added === 1 ? 'body' : 'bodies'}.`);
+    // Surface batch failures (e.g. a logged-out X session turns every fetch into a
+    // failure) instead of reporting a falsely reassuring "Imported 0 article bodies."
+    if (failed > 0) {
+      new Notice(`Imported ${added} article ${added === 1 ? 'body' : 'bodies'} — ${failed} failed (check you're logged in to X).`);
+    } else {
+      new Notice(`Imported ${added} article ${added === 1 ? 'body' : 'bodies'}.`);
+    }
   }
 
   // User-triggered backfill: scan every bookmark note in the configured folder and
